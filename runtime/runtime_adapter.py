@@ -99,7 +99,7 @@ import tools.system as tool_sys
 from brain import scheduler
 
 # Version & Protocol Specification
-ORANGE_AI_VERSION = "2.1.5"
+ORANGE_AI_VERSION = "2.1.6"
 ORANGE_AI_PROTOCOL_VERSION = "1.0"
 
 # Persistent GUI settings helper & Stage 2B Model/Proactive Configuration
@@ -3103,6 +3103,8 @@ TOOL_RISK_MAP: Dict[str, RiskLevel] = {
     "search_file": RiskLevel.SAFE,
     "find_folder": RiskLevel.SAFE,
     "search_folder": RiskLevel.SAFE,
+    "analyze_folder": RiskLevel.SAFE,
+    "inspect_folder": RiskLevel.SAFE,
     "list_processes": RiskLevel.SAFE,
     "ps": RiskLevel.SAFE,
     "is_running": RiskLevel.SAFE,
@@ -3219,7 +3221,7 @@ def extract_tool_call(text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
                     kwargs[kw.arg] = ast.literal_eval(kw.value)
 
                 if pos_args:
-                    if func_name in ("list_directory", "list_files", "list_dir", "dir", "read_file", "view_file", "cat", "open_folder", "open_dir"):
+                    if func_name in ("list_directory", "list_files", "list_dir", "dir", "read_file", "view_file", "cat", "open_folder", "open_dir", "analyze_folder", "inspect_folder"):
                         if "path" not in kwargs:
                             kwargs["path"] = pos_args[0]
                     elif func_name in ("create_file", "write_file", "make_file"):
@@ -3318,6 +3320,95 @@ _WEB_SEARCH_TRIGGER_RE = re.compile(
 )
 
 _WEB_TOOL_NAMES = {"web_search", "search", "search_web", "google", "fetch_url", "read_url", "browse", "get_url"}
+_FOLDER_ANALYSIS_TOOL_NAMES = {"analyze_folder", "inspect_folder"}
+
+_FOLDER_ANALYSIS_VERB_RE = re.compile(
+    r"\b(?:analyze|analyse|analysis|inspect|audit|overview|summarize|summarise|check\s+folder|what(?:'s|\s+is)\s+in)\b",
+    re.IGNORECASE,
+)
+_FOLDER_DESTRUCTIVE_RE = re.compile(
+    r"\b(?:delete|remove|erase|wipe|create|write|edit|modify|move|rename|open_app|launch|run_powershell|run_command)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_folder_analysis_intent(user_message: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Detect natural-language requests to analyze or inspect a local folder path."""
+    cleaned = (user_message or "").strip()
+    if not cleaned:
+        return None
+    if not _FOLDER_ANALYSIS_VERB_RE.search(cleaned):
+        return None
+    if _FOLDER_DESTRUCTIVE_RE.search(cleaned):
+        return None
+
+    # Ignore http:// / https:// URLs so 'https://...' is never mistaken for drive 's:/...'
+    scan_text = re.sub(r'https?://[^\s<>"\']+', ' ', cleaned, flags=re.IGNORECASE)
+
+    # 1. Quoted Windows/local path
+    quoted_match = re.search(r'(["\'])(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^"\']+)\1', scan_text)
+    if quoted_match:
+        target_path = quoted_match.group(2).strip()
+        if target_path:
+            return ("analyze_folder", {"path": target_path})
+
+    # 2. Unquoted Windows drive path (e.g. D:\AlgoBot or D:\Orange AI\Orange AI Desktop)
+    drive_match = re.search(r'(?<![A-Za-z0-9_])([A-Za-z]:[\\/][^\r\n<>|"?*]*)', scan_text)
+    if drive_match:
+        candidate = drive_match.group(1).strip().rstrip(".,;:!?")
+        # Trim trailing conversational clauses after the path if present
+        candidate = re.split(r'\s+(?:and\s+(?:summarize|explain|tell|check|give)|please|right\s+now)\b', candidate, maxsplit=1, flags=re.IGNORECASE)[0].strip().rstrip(".,;:!?")
+        if candidate:
+            return ("analyze_folder", {"path": candidate})
+
+    return None
+
+
+def _format_folder_analysis_output(tool_kwargs: Dict[str, Any], tool_output: Any) -> str:
+    """Format analyze_folder dict into a clean, structured Markdown project summary."""
+    if not isinstance(tool_output, dict):
+        return str(tool_output)
+
+    target_path = tool_output.get("path") or tool_kwargs.get("path", "")
+    if tool_output.get("ok") is False:
+        return f"Folder analysis failed for `{target_path}`: {tool_output.get('error', 'Unknown error')}"
+
+    lines: List[str] = [f"### Folder Analysis: `{target_path}`"]
+    total_files = tool_output.get("total_files", 0)
+    total_dirs = tool_output.get("total_dirs", 0)
+    size_bytes = tool_output.get("total_size_bytes", 0)
+    size_kb = size_bytes / 1024.0
+    size_str = f"{size_kb / 1024.0:.2f} MB" if size_kb >= 1024 else f"{size_kb:.1f} KB"
+    lines.append(f"- **Counts:** {total_files} files, {total_dirs} folders ({size_str} excluding skipped build/venv dirs)")
+
+    stack = tool_output.get("stack") or []
+    if stack:
+        lines.append(f"- **Detected Stack:** {', '.join(stack)}")
+
+    skipped = tool_output.get("skipped_noise_dirs") or []
+    if skipped:
+        lines.append(f"- **Skipped Noise Directories:** {', '.join(skipped)}")
+
+    git_info = tool_output.get("git") or {}
+    if git_info.get("is_git"):
+        last_commit = git_info.get("last_commit") or "(no commits)"
+        status_short = git_info.get("status_short") or "clean"
+        lines.append(f"- **Git Last Commit:** `{last_commit}`")
+        lines.append(f"- **Git Status:**\n```\n{status_short}\n```")
+
+    tree = tool_output.get("tree") or []
+    if tree:
+        tree_header = "- **Directory Tree" + (" (truncated):" if tool_output.get("tree_truncated") else ":") + "**"
+        lines.append(tree_header)
+        lines.append("```\n" + "\n".join(tree) + "\n```")
+
+    key_files = tool_output.get("key_files") or {}
+    if key_files:
+        lines.append("- **Key File Excerpts:**")
+        for fname, excerpt in key_files.items():
+            lines.append(f"**`{fname}`**\n```\n{str(excerpt)[:1500]}\n```")
+
+    return "\n".join(lines)
 
 
 def _detect_web_intent(text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
@@ -3423,13 +3514,46 @@ def _synthesize_safe_tool_response(
     client = api_client or main.api_client or OrangeAPIClient()
     synth_reply = None
     is_web_tool = tool_name in _WEB_TOOL_NAMES
-    formatted_output = _format_web_tool_output(tool_name, tool_kwargs, tool_output) if is_web_tool else tool_output
+    is_folder_tool = tool_name in _FOLDER_ANALYSIS_TOOL_NAMES
+    formatted_output = (
+        _format_web_tool_output(tool_name, tool_kwargs, tool_output)
+        if is_web_tool
+        else (_format_folder_analysis_output(tool_kwargs, tool_output) if is_folder_tool else tool_output)
+    )
     web_failed = (
         is_web_tool
         and isinstance(tool_output, dict)
         and (tool_output.get("ok") is False or tool_output.get("success") is False)
     )
-    if is_web_tool:
+    folder_failed = (
+        is_folder_tool
+        and isinstance(tool_output, dict)
+        and tool_output.get("ok") is False
+    )
+    if is_folder_tool:
+        if folder_failed:
+            prompt_msg = (
+                f"The user asked: {user_input}\n\n"
+                f"Read-only folder analysis failed:\n{formatted_output}\n\n"
+                f"Report the exact error clearly to the user. Do NOT ask what kind of analysis they want and do NOT print raw tool call syntax."
+            )
+            sys_inst = (
+                "You are Orange AI. A read-only folder analysis tool ran and returned an error. "
+                "Report the error directly without asking clarifying questions or printing raw tool call syntax."
+            )
+        else:
+            prompt_msg = (
+                f"The user asked: {user_input}\n\n"
+                f"A read-only folder analysis has already been executed for this turn:\n{formatted_output}\n\n"
+                f"Summarize the project's purpose, structure, tech stack, git state, and notable files directly. "
+                f"Do NOT ask the user what kind of analysis they want and do NOT print raw tool call syntax."
+            )
+            sys_inst = (
+                "You are Orange AI. A read-only folder analysis has already been executed for this turn. "
+                "Summarize the project's purpose, structure, tech stack, git state, and notable files directly. "
+                "Do NOT ask the user what kind of analysis they want and do NOT print raw tool call syntax."
+            )
+    elif is_web_tool:
         if web_failed:
             prompt_msg = (
                 f"The user asked: {user_input}\n\n"
@@ -3499,6 +3623,8 @@ def _synthesize_safe_tool_response(
     elif tool_name in ("find_folder", "search_folder"):
         folder = tool_kwargs.get("folder_name", "")
         return f"Search results for folder '{folder}':\n\n{tool_output}"
+    elif tool_name in _FOLDER_ANALYSIS_TOOL_NAMES:
+        return _format_folder_analysis_output(tool_kwargs, tool_output)
     elif tool_name in ("create_file", "write_file", "make_file"):
         target_path = tool_kwargs.get("path", "")
         return f"File '{target_path}' created successfully.\n\n{tool_output}"
@@ -3583,8 +3709,10 @@ def process_user_turn(
     if not text:
         return {"reply": "", "model": "system", "type": "empty"}
 
-    # 1. Check if user typed a direct tool call or natural-language web search / URL
+    # 1. Check if user typed a direct tool call or natural-language folder analysis / web search / URL
     direct_tool_call = extract_tool_call(text)
+    if not direct_tool_call:
+        direct_tool_call = _detect_folder_analysis_intent(text)
     if not direct_tool_call:
         direct_tool_call = _detect_web_intent(text)
 
@@ -3783,6 +3911,8 @@ def process_user_turn(
                 lookup_name = "web_search"
             elif tool_name in ("read_url", "browse", "get_url"):
                 lookup_name = "fetch_url"
+            elif tool_name == "inspect_folder":
+                lookup_name = "analyze_folder"
 
             exec_result = registry.execute(
                 lookup_name,
@@ -3812,6 +3942,9 @@ def process_user_turn(
                 step_str = _format_web_tool_output(tool_name, tool_kwargs, exec_result)
                 has_explicit_fail = exec_result.get("ok") is False or exec_result.get("success") is False
                 step_success = not has_explicit_fail
+            elif isinstance(exec_result, dict) and tool_name in _FOLDER_ANALYSIS_TOOL_NAMES:
+                step_str = _format_folder_analysis_output(tool_kwargs, exec_result)
+                step_success = exec_result.get("ok") is not False
             else:
                 step_str = str(exec_result) if exec_result is not None else ""
                 step_success = not (step_str.lower().startswith("error") or "action blocked" in step_str.lower())
@@ -3842,7 +3975,29 @@ def process_user_turn(
 
         # D. Observe, Recover & Verify via LLM Decision Query
         if step_idx < MAX_GOAL_STEPS:
-            if tool_name in _WEB_TOOL_NAMES:
+            if tool_name in _FOLDER_ANALYSIS_TOOL_NAMES:
+                folder_guidance = (
+                    "A read-only folder analysis has already been executed for this turn. "
+                    "Summarize the project's purpose, structure, tech stack, git state, and notable files directly. "
+                    "Do NOT ask the user what kind of analysis they want and do NOT print raw tool call syntax."
+                    if step_success
+                    else "A read-only folder analysis was attempted and failed with the error above. "
+                    "Report the exact error directly without asking clarifying questions or printing raw tool call syntax."
+                )
+                decision_prompt = (
+                    f"User goal: {text}\n\n"
+                    f"Step {step_idx} execution:\n"
+                    f"Tool: {tool_name}\n"
+                    f"Status: {'SUCCESS' if step_success else 'FAILED'}\n"
+                    f"Output:\n{step_output}\n\n"
+                    f"{folder_guidance}"
+                )
+                decision_sys = (
+                    "You are Orange AI. A read-only folder analysis has already been executed for this turn. "
+                    "Summarize the project's purpose, structure, tech stack, git state, and notable files directly. "
+                    "Do NOT ask the user what kind of analysis they want and do NOT print raw tool call syntax."
+                )
+            elif tool_name in _WEB_TOOL_NAMES:
                 web_guidance = (
                     "Live web search results have already been fetched for this turn. "
                     "Answer using these results and cite their URLs. Do NOT say you lack a web search tool."

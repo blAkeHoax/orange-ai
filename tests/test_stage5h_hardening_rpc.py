@@ -107,6 +107,54 @@ class TestStage5HardeningRPC(unittest.TestCase):
                     self.assertEqual(mock_exec.call_args[0][0], "fetch_url")
                     self.assertEqual(mock_exec.call_args[1].get("url"), "https://example.com/bare-url")
 
+    def test_analyze_folder_risk_intent_and_routing(self):
+        self.assertEqual(ra.get_tool_risk("analyze_folder"), RiskLevel.SAFE)
+
+        # Intent detection on natural folder analysis phrasings (pure string parsing, no disk access)
+        self.assertEqual(
+            ra._detect_folder_analysis_intent(r"run a analysis of the folder D:\AlgoBot"),
+            ("analyze_folder", {"path": r"D:\AlgoBot"}),
+        )
+        self.assertEqual(
+            ra._detect_folder_analysis_intent(r"analyze D:\CreatorPulse"),
+            ("analyze_folder", {"path": r"D:\CreatorPulse"}),
+        )
+        self.assertEqual(
+            ra._detect_folder_analysis_intent(r'inspect folder "D:\Orange AI\Orange AI Desktop"'),
+            ("analyze_folder", {"path": r"D:\Orange AI\Orange AI Desktop"}),
+        )
+        self.assertIsNone(ra._detect_folder_analysis_intent(r"delete folder D:\Temp\old"))
+
+        mock_client = MagicMock()
+        mock_client.assist.return_value = {"reply": "AlgoBot is a trading automation project."}
+        fake_analysis = {
+            "ok": True,
+            "path": r"D:\AlgoBot",
+            "name": "AlgoBot",
+            "total_files": 12,
+            "total_dirs": 3,
+            "total_size_bytes": 4096,
+            "skipped_noise_dirs": [".venv"],
+            "tree": ["main.py", "README.md"],
+            "tree_truncated": False,
+            "stack": ["Python", "Git"],
+            "key_files": {"README.md": "# AlgoBot"},
+            "git": {"is_git": True, "status_short": "", "last_commit": "abc1234 init"},
+        }
+        with patch.object(ra.main, "api_client", mock_client):
+            with patch("runtime_adapter.main.process_user_turn"):
+                with patch("tools.registry.registry.execute", return_value=fake_analysis) as mock_exec:
+                    res = ra.process_user_turn(r"run a analysis of the folder D:\AlgoBot")
+                    self.assertEqual(mock_exec.call_args[0][0], "analyze_folder")
+                    self.assertEqual(mock_exec.call_args[1].get("path"), r"D:\AlgoBot")
+                    self.assertTrue(res.get("tool_steps"))
+                    self.assertEqual(res["tool_steps"][0]["tool"], "analyze_folder")
+                    self.assertIn("A read-only folder analysis has already been executed", mock_client.assist.call_args[1]["message"])
+
+        from brain.personality import SYSTEM_PROMPT
+        self.assertIn("analyze_folder", SYSTEM_PROMPT)
+        self.assertIn("without Windows", SYSTEM_PROMPT)
+
 
 if __name__ == "__main__":
     unittest.main()
