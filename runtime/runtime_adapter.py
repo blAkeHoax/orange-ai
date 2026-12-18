@@ -99,7 +99,7 @@ import tools.system as tool_sys
 from brain import scheduler
 
 # Version & Protocol Specification
-ORANGE_AI_VERSION = "2.1.4"
+ORANGE_AI_VERSION = "2.1.5"
 ORANGE_AI_PROTOCOL_VERSION = "1.0"
 
 # Persistent GUI settings helper & Stage 2B Model/Proactive Configuration
@@ -2975,9 +2975,7 @@ def handle_system_shutdown_for_update(params: Dict[str, Any]) -> Dict[str, Any]:
     with getattr(scheduler, "_thread_lock", threading.Lock()):
         job_worker = getattr(scheduler, "_active_job_thread", None)
     if job_worker is not None and job_worker.is_alive():
-        job_worker.join(timeout=6.0)
-        if job_worker.is_alive():
-            raise RuntimeError("Pre-update abort: scheduler job worker thread is still alive after stop timeout")
+        raise RuntimeError("Pre-update abort: scheduler job worker thread is still alive after stop timeout")
     logger.info("[SHUTDOWN-FOR-UPDATE] Scheduler stopped and verified terminated.")
 
     # 4. Stop Stage 2C background workers and verify termination
@@ -3295,6 +3293,121 @@ def extract_tool_call(text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
     return None
 
 
+_WEB_CAPABILITY_QUESTION_RE = re.compile(
+    r'^(?:can\s+you|could\s+you|do\s+you(?:\s+know\s+how\s+to)?|are\s+you\s+able\s+to)\s+'
+    r'(?:(?:run|do|perform)\s+(?:a\s+)?)?'
+    r'(?:web\s+search|search\s+(?:the\s+|in\s+the\s+|on\s+the\s+)?(?:web|internet|online)|'
+    r'browse\s+(?:the\s+)?(?:web|internet)|access\s+(?:the\s+)?internet|look\s+things\s+up(?:\s+online)?)\s*\??$',
+    re.IGNORECASE,
+)
+
+_WEB_SEARCH_TRIGGER_RE = re.compile(
+    r'\b(?:'
+    r'web\s+search|'
+    r'search\s+(?:the\s+|in\s+the\s+|on\s+the\s+)?(?:web|internet)|'
+    r'search\s+online|'
+    r'search\s+for|'
+    r'google|'
+    r'look\s+up|'
+    r'find\s+online|'
+    r'latest\s+news|'
+    r'current\s+price|'
+    r"today'?s"
+    r')\b',
+    re.IGNORECASE,
+)
+
+_WEB_TOOL_NAMES = {"web_search", "search", "search_web", "google", "fetch_url", "read_url", "browse", "get_url"}
+
+
+def _detect_web_intent(text: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Detect pasted URLs or natural-language web search requests and extract clean parameters."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+
+    # 1. Any pasted http:// or https:// URL routes to fetch_url (unless explicit local app/file tool command)
+    url_match = re.search(r'https?://[^\s<>"\']+', cleaned)
+    if url_match and not lowered.startswith(("open ", "launch ", "start ", "run_", "edit_", "write_", "delete_")):
+        target_url = url_match.group(0).rstrip(".,;)")
+        return ("fetch_url", {"url": target_url})
+
+    # 2. Pure capability question ("can you search the internet?") -> let conversational LLM confirm capability
+    if _WEB_CAPABILITY_QUESTION_RE.fullmatch(lowered):
+        return None
+
+    # 3. Avoid hijacking local file/folder/process searches unless explicit web cue is present
+    has_explicit_web_cue = bool(re.search(r'\b(?:web|internet|online|google|news|price|today\'?s)\b', lowered))
+    if not has_explicit_web_cue and re.search(
+        r'\b(?:file|files|folder|folders|directory|directories|process|processes|memory|memories|logs?)\b',
+        lowered,
+    ):
+        return None
+
+    # 4. Natural-language web search trigger
+    if _WEB_SEARCH_TRIGGER_RE.search(lowered):
+        stripped = re.sub(
+            r'^(?:(?:please|can\s+you|could\s+you|would\s+you|hey\s+orange(?:\s+ai)?)\s*[,:]?\s*)*'
+            r'(?:(?:run|do|perform|make|execute|start|give\s+me)\s+(?:a|an)?\s*)?'
+            r'(?:web\s+search|search\s+(?:the\s+|in\s+the\s+|on\s+the\s+)?(?:web|internet)|search\s+online|search|google|look\s+up|find\s+online)'
+            r'(?:\s+(?:for|about|on|regarding))?\s+',
+            '',
+            cleaned,
+            flags=re.IGNORECASE,
+        ).strip()
+        if stripped != cleaned and stripped:
+            query = stripped.rstrip("?.! ").strip()
+        else:
+            query = re.sub(
+                r'^(?:(?:please|can\s+you|could\s+you|would\s+you)\s*[,:]?\s*)*'
+                r'(?:(?:tell\s+me|what\s+is|what\'?s|check|get|show\s+me|find)\s+)?(?:the\s+)?',
+                '',
+                cleaned,
+                flags=re.IGNORECASE,
+            ).strip().rstrip("?.! ").strip()
+        if query and len(query) >= 2:
+            return ("web_search", {"query": query})
+
+    return None
+
+
+def _format_web_tool_output(tool_name: str, tool_kwargs: Dict[str, Any], tool_output: Any) -> str:
+    """Format web_search / fetch_url dicts into clean Title, URL, Snippet blocks or explicit errors."""
+    if tool_name in ("web_search", "search", "search_web", "google"):
+        if isinstance(tool_output, dict):
+            results = tool_output.get("results") or []
+            ok_flag = tool_output.get("ok", tool_output.get("success", bool(results)))
+            err = tool_output.get("error")
+            query = tool_kwargs.get("query", tool_output.get("query", ""))
+            if results:
+                lines = []
+                for idx, r in enumerate(results, 1):
+                    title = str(r.get("title", "")).strip()
+                    url = str(r.get("url", "")).strip()
+                    snippet = str(r.get("snippet", "")).strip()
+                    lines.append(f"{idx}. Title: {title}\n   URL: {url}\n   Snippet: {snippet}")
+                return "\n".join(lines)
+            if ok_flag is False or err:
+                return f"Web search error for '{query}': {err or 'Live search endpoints failed.'}"
+            return f"No search results found for '{query}'."
+        return str(tool_output)
+
+    if tool_name in ("fetch_url", "read_url", "browse", "get_url"):
+        if isinstance(tool_output, dict):
+            ok_flag = tool_output.get("ok", tool_output.get("success", bool(tool_output.get("content"))))
+            err = tool_output.get("error")
+            url = tool_output.get("url", tool_kwargs.get("url", ""))
+            if ok_flag and tool_output.get("content"):
+                title = str(tool_output.get("title", "")).strip()
+                content = str(tool_output.get("content", ""))[:6000]
+                return f"Title: {title}\nURL: {url}\nContent:\n{content}"
+            return f"Failed to fetch URL '{url}': {err or 'No readable content retrieved.'}"
+        return str(tool_output)
+
+    return str(tool_output)
+
+
 def _synthesize_safe_tool_response(
     tool_name: str,
     tool_kwargs: Dict[str, Any],
@@ -3309,17 +3422,51 @@ def _synthesize_safe_tool_response(
     """
     client = api_client or main.api_client or OrangeAPIClient()
     synth_reply = None
+    is_web_tool = tool_name in _WEB_TOOL_NAMES
+    formatted_output = _format_web_tool_output(tool_name, tool_kwargs, tool_output) if is_web_tool else tool_output
+    web_failed = (
+        is_web_tool
+        and isinstance(tool_output, dict)
+        and (tool_output.get("ok") is False or tool_output.get("success") is False)
+    )
+    if is_web_tool:
+        if web_failed:
+            prompt_msg = (
+                f"The user asked: {user_input}\n\n"
+                f"Tool '{tool_name}' attempted a live web lookup and failed:\n{formatted_output}\n\n"
+                f"Report the exact error above to the user. Do NOT say you lack a web search tool."
+            )
+            sys_inst = (
+                "You are Orange AI. A live web search tool was executed and returned an error. "
+                "Surface the real network/search error clearly. Do NOT claim you lack a web search tool."
+            )
+        else:
+            prompt_msg = (
+                f"The user asked: {user_input}\n\n"
+                f"Live web search results have already been fetched for this turn:\n{formatted_output}\n\n"
+                f"Answer using these results and cite their URLs. Do NOT say you lack a web search tool."
+            )
+            sys_inst = (
+                "You are Orange AI. Live web search results have already been fetched for this turn. "
+                "Answer using these results and cite their URLs. Do NOT say you lack a web search tool."
+            )
+    else:
+        prompt_msg = (
+            f"The user asked: {user_input}\n\n"
+            f"The tool '{tool_name}' was executed locally and returned the following result:\n"
+            f"{tool_output}\n\n"
+            f"Please provide a concise, grounded natural-language answer to the user based strictly on the tool result above. "
+            f"Do NOT output pseudo-code or tool call syntax."
+        )
+        sys_inst = (
+            "You are Orange AI. You just executed a local desktop tool to answer the user's request. "
+            "Present the results clearly, concisely, and naturally. Never output pseudo-code or tool call syntax."
+        )
     try:
         synth_result = client.assist(
-            message=(
-                f"The user asked: {user_input}\n\n"
-                f"The tool '{tool_name}' was executed locally and returned the following result:\n"
-                f"{tool_output}\n\n"
-                f"Please provide a concise, grounded natural-language answer to the user based strictly on the tool result above. "
-                f"Do NOT output pseudo-code or tool call syntax."
-            ),
+            message=prompt_msg,
             history=[],
-            system_instruction="You are Orange AI. You just executed a local desktop tool to answer the user's request. Present the results clearly, concisely, and naturally. Never output pseudo-code or tool call syntax.",
+            system_instruction=sys_inst,
         )
         if synth_result:
             if isinstance(synth_result, dict):
@@ -3359,6 +3506,9 @@ def _synthesize_safe_tool_response(
         if isinstance(tool_output, dict) and "results" in tool_output:
             res_list = tool_output.get("results") or []
             if not res_list:
+                err = tool_output.get("error")
+                if err:
+                    return f"Web search for '{tool_kwargs.get('query', '')}' failed: {err}"
                 return f"No search results found for '{tool_kwargs.get('query', '')}'."
             formatted = [f"- **[{r.get('title', '')}]({r.get('url', '')})**\n  {r.get('snippet', '')}" for r in res_list]
             return f"Search results for **{tool_kwargs.get('query', '')}**:\n\n" + "\n\n".join(formatted)
@@ -3368,6 +3518,8 @@ def _synthesize_safe_tool_response(
             title = tool_output.get("title", "")
             content = tool_output.get("content", "")
             url = tool_output.get("url", "")
+            if not content and tool_output.get("error"):
+                return f"Failed to fetch **{url}**: {tool_output.get('error')}"
             return f"**{title}** ({url})\n\n{content[:2000]}"
         return f"{tool_output}"
     else:
@@ -3431,18 +3583,10 @@ def process_user_turn(
     if not text:
         return {"reply": "", "model": "system", "type": "empty"}
 
-    # 1. Check if user typed a direct tool call
+    # 1. Check if user typed a direct tool call or natural-language web search / URL
     direct_tool_call = extract_tool_call(text)
     if not direct_tool_call:
-        lowered = text.lower()
-        url_match = re.search(r'https?://[^\s<>"]+', text)
-        if url_match and any(w in lowered for w in ("summarize", "read", "fetch", "check", "inspect", "what is on", "tell me about", "open link")):
-            target_url = url_match.group(0).rstrip(".,;)")
-            direct_tool_call = ("fetch_url", {"url": target_url})
-        elif lowered.startswith(("search the web for ", "search online for ", "search for ", "google ", "web search ")):
-            search_query = re.sub(r'^(search the web for|search online for|search for|google|web search)\s+', '', text, flags=re.IGNORECASE).strip()
-            if search_query:
-                direct_tool_call = ("web_search", {"query": search_query})
+        direct_tool_call = _detect_web_intent(text)
 
     # 2. If not a direct tool call, let main.process_user_turn process initial turn
     global _session_conversational_state
@@ -3664,8 +3808,13 @@ def process_user_turn(
             step_output = f"Error: {exec_err}"
             step_success = False
         else:
-            step_str = str(exec_result) if exec_result is not None else ""
-            step_success = not (step_str.lower().startswith("error") or "action blocked" in step_str.lower())
+            if isinstance(exec_result, dict) and tool_name in _WEB_TOOL_NAMES:
+                step_str = _format_web_tool_output(tool_name, tool_kwargs, exec_result)
+                has_explicit_fail = exec_result.get("ok") is False or exec_result.get("success") is False
+                step_success = not has_explicit_fail
+            else:
+                step_str = str(exec_result) if exec_result is not None else ""
+                step_success = not (step_str.lower().startswith("error") or "action blocked" in step_str.lower())
             if not step_success:
                 record_workspace_failure(target_desc, step_str)
             step_record = {
@@ -3693,21 +3842,48 @@ def process_user_turn(
 
         # D. Observe, Recover & Verify via LLM Decision Query
         if step_idx < MAX_GOAL_STEPS:
-            decision_prompt = (
-                f"User goal: {text}\n\n"
-                f"Step {step_idx} execution:\n"
-                f"Tool: {tool_name}\n"
-                f"Status: {'SUCCESS' if step_success else 'FAILED'}\n"
-                f"Output:\n{step_output}\n\n"
-                f"Are all tasks for this goal complete? If yes, provide your final response to the user. "
-                f"If another step is needed or error recovery is required, respond ONLY with a JSON object: "
-                f'{{"tool": "<name>", "arguments": {{...}}}}'
-            )
+            if tool_name in _WEB_TOOL_NAMES:
+                web_guidance = (
+                    "Live web search results have already been fetched for this turn. "
+                    "Answer using these results and cite their URLs. Do NOT say you lack a web search tool."
+                    if step_success
+                    else "Live web search was attempted for this turn and failed with the error above. "
+                    "Report the exact error to the user. Do NOT say you lack a web search tool."
+                )
+                decision_prompt = (
+                    f"User goal: {text}\n\n"
+                    f"Step {step_idx} execution:\n"
+                    f"Tool: {tool_name}\n"
+                    f"Status: {'SUCCESS' if step_success else 'FAILED'}\n"
+                    f"Output:\n{step_output}\n\n"
+                    f"{web_guidance}\n"
+                    f"If another web fetch/search step is strictly needed, respond ONLY with JSON: "
+                    f'{{"tool": "<name>", "arguments": {{...}}}}'
+                )
+                decision_sys = (
+                    "You are Orange AI. Live web search results have already been fetched for this turn. "
+                    "Answer using these results and cite their URLs. Do NOT say you lack a web search tool."
+                )
+            else:
+                decision_prompt = (
+                    f"User goal: {text}\n\n"
+                    f"Step {step_idx} execution:\n"
+                    f"Tool: {tool_name}\n"
+                    f"Status: {'SUCCESS' if step_success else 'FAILED'}\n"
+                    f"Output:\n{step_output}\n\n"
+                    f"Are all tasks for this goal complete? If yes, provide your final response to the user. "
+                    f"If another step is needed or error recovery is required, respond ONLY with a JSON object: "
+                    f'{{"tool": "<name>", "arguments": {{...}}}}'
+                )
+                decision_sys = (
+                    "You are Orange AI's autonomous execution planner. Determine if more steps are needed or if the goal is complete. "
+                    "If another step or recovery is needed, output JSON tool call. Otherwise output the final response."
+                )
             try:
                 client = getattr(main, "api_client", None) or (_api_client if "_api_client" in globals() and _api_client else None) or OrangeAPIClient()
                 resp = client.assist(
                     message=decision_prompt,
-                    system_instruction="You are Orange AI's autonomous execution planner. Determine if more steps are needed or if the goal is complete. If another step or recovery is needed, output JSON tool call. Otherwise output the final response.",
+                    system_instruction=decision_sys,
                     task_type="agent_decision",
                 )
                 if isinstance(resp, dict):

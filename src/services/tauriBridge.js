@@ -1,6 +1,8 @@
 // src/services/tauriBridge.js - Shared Tauri 2 IPC Integration Layer for Orange AI Desktop 2.0
 // Connects React to the Rust supervisor and Python runtime adapter via JSON-RPC.
 
+import { invalidateSettingsCache } from './notificationBridge';
+
 let tauriCore = null;
 let tauriEvent = null;
 
@@ -293,7 +295,9 @@ export async function getSettings() {
 }
 
 export async function updateSettings(settings) {
-  return await callRuntime('settings.update', { settings });
+  const res = await callRuntime('settings.update', { settings });
+  invalidateSettingsCache();
+  return res;
 }
 
 // ==========================================

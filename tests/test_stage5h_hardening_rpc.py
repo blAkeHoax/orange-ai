@@ -50,27 +50,62 @@ class TestStage5HardeningRPC(unittest.TestCase):
         self.assertEqual(ra.get_tool_risk("read_url"), RiskLevel.SAFE)
 
     def test_web_search_and_url_query_routing(self):
-        # 1. Web search query auto-routing
-        with patch("runtime_adapter.main.process_user_turn") as mock_turn:
-            with patch("runtime_adapter._synthesize_safe_tool_response", return_value="Here is what I found"):
-                with patch("brain.api_client.OrangeAPIClient.assist", return_value={"reply": "Done"}):
-                    with patch("tools.registry.registry.execute", return_value={"results": []}) as mock_exec:
+        mock_client = MagicMock()
+        mock_client.assist.return_value = {"reply": "Done"}
+
+        # 1. Web search query auto-routing ("search the web for ...")
+        with patch.object(ra.main, "api_client", mock_client):
+            with patch("runtime_adapter.main.process_user_turn"):
+                with patch("runtime_adapter._synthesize_safe_tool_response", return_value="Here is what I found"):
+                    with patch("tools.registry.registry.execute", return_value={"ok": True, "results": [{"title": "Rust 2024", "url": "https://rust-lang.org", "snippet": "Edition 2024"}]}) as mock_exec:
                         res = ra.process_user_turn("search the web for latest Rust 2024 features")
                         self.assertIn("reply", res)
                         mock_exec.assert_called()
                         call_name = mock_exec.call_args[0][0]
                         self.assertEqual(call_name, "web_search")
+                        self.assertEqual(mock_exec.call_args[1].get("query"), "latest Rust 2024 features")
+                        self.assertTrue(res.get("tool_steps"))
+                        self.assertEqual(res["tool_steps"][0]["tool"], "web_search")
+                        self.assertIn("Live web search results have already been fetched", mock_client.assist.call_args[1]["message"])
 
-        # 2. URL fetch auto-routing
-        with patch("runtime_adapter.main.process_user_turn") as mock_turn:
-            with patch("runtime_adapter._synthesize_safe_tool_response", return_value="Here is page summary"):
-                with patch("brain.api_client.OrangeAPIClient.assist", return_value={"reply": "Done"}):
-                    with patch("tools.registry.registry.execute", return_value={"title": "Test", "content": "Hello"}) as mock_exec:
+        # 2. Natural phrasings: "run a web search about doomsday" & "search in the internet for ..."
+        for prompt_text, expected_q in (
+            ("run a web search about doomsday", "doomsday"),
+            ("search in the internet for Python 3.13 release", "Python 3.13 release"),
+            ("google Avengers Doomsday", "Avengers Doomsday"),
+        ):
+            mock_client.reset_mock()
+            with patch.object(ra.main, "api_client", mock_client):
+                with patch("runtime_adapter.main.process_user_turn"):
+                    with patch("tools.registry.registry.execute", return_value={"ok": True, "results": [{"title": expected_q, "url": "https://example.com", "snippet": "Details"}]}) as mock_exec:
+                        res = ra.process_user_turn(prompt_text)
+                        self.assertEqual(mock_exec.call_args[0][0], "web_search")
+                        self.assertEqual(mock_exec.call_args[1].get("query"), expected_q)
+                        self.assertEqual(res["tool_steps"][0]["tool"], "web_search")
+
+        # 3. Pure capability question does NOT hijack into web_search and SYSTEM_PROMPT confirms capability
+        from brain.personality import SYSTEM_PROMPT
+        self.assertIn("web_search", SYSTEM_PROMPT)
+        self.assertIn("fetch_url", SYSTEM_PROMPT)
+        self.assertIsNone(ra._detect_web_intent("can you search the internet?"))
+
+        # 4. URL fetch auto-routing (any pasted http/https URL)
+        with patch.object(ra.main, "api_client", mock_client):
+            with patch("runtime_adapter.main.process_user_turn"):
+                with patch("runtime_adapter._synthesize_safe_tool_response", return_value="Here is page summary"):
+                    with patch("tools.registry.registry.execute", return_value={"ok": True, "title": "Test", "content": "Hello"}) as mock_exec:
                         res = ra.process_user_turn("summarize this page: https://example.com/blog")
                         self.assertIn("reply", res)
                         mock_exec.assert_called()
                         call_name = mock_exec.call_args[0][0]
                         self.assertEqual(call_name, "fetch_url")
+
+        with patch.object(ra.main, "api_client", mock_client):
+            with patch("runtime_adapter.main.process_user_turn"):
+                with patch("tools.registry.registry.execute", return_value={"ok": True, "title": "Bare", "content": "Body"}) as mock_exec:
+                    res = ra.process_user_turn("https://example.com/bare-url")
+                    self.assertEqual(mock_exec.call_args[0][0], "fetch_url")
+                    self.assertEqual(mock_exec.call_args[1].get("url"), "https://example.com/bare-url")
 
 
 if __name__ == "__main__":

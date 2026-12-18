@@ -383,7 +383,7 @@ class TestStage45BPhase2DatabaseSafety(unittest.TestCase):
         """Verify that if scheduler worker thread remains alive after stop, update preparation aborts."""
         stop_blocker = threading.Event()
         def uncooperative_scheduler_worker():
-            stop_blocker.wait(5.0)
+            stop_blocker.wait(8.0)
 
         t_sched = threading.Thread(target=uncooperative_scheduler_worker, name="UncooperativeSchedulerWorker", daemon=True)
         t_sched.start()

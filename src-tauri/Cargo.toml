@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "2.1.4"
+version = "2.1.5"
 description = "Orange AI Desktop 2.0"
 authors = ["Sayan"]
 license = ""
